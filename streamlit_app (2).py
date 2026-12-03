@@ -1,24 +1,25 @@
 """
-画像アップロードからSNS投稿文＆ハッシュタグを自動生成するStreamlitアプリ（ローカルAI / Ollama版）
+画像アップロードからSNS投稿文＆ハッシュタグを自動生成するStreamlitアプリ（Gemini API / Streamlit Cloud対応版）
 
 【事前準備】
-1. Ollamaをインストールしてください（https://ollama.com/）
-2. ターミナルで画像対応モデルをダウンロードしてください（例: gemma3:4b）:
-   ollama pull gemma3:4b
-3. 必要なPythonライブラリをインストールしてください:
-   pip install streamlit ollama pillow pydantic
+1. 必要なライブラリをインストールしてください:
+   pip install streamlit google-genai pillow
+2. APIキーを以下のいずれかに設定してください（画面にAPIキー入力欄は出しません）:
+   - Streamlit Cloud: 管理画面の「Settings」→「Secrets」に GEMINI_API_KEY = "あなたのAPIキー" を登録
+   - ローカル実行: .streamlit/secrets.toml または環境変数 GEMINI_API_KEY に設定
 
 【実行方法】
-Ollamaが起動している状態で、ターミナルから以下を実行してください:
 streamlit run sns_post_generator.py
 """
 
 import io
+import os
 import re
 import time
 from PIL import Image
 import streamlit as st
-import ollama
+from google import genai
+from google.genai import types
 
 # ==========================================
 # 1. ページの基本設定
@@ -57,10 +58,20 @@ def highlight_hashtags(text: str) -> str:
     )
 
 
+def get_api_key() -> str:
+    """Streamlit Secrets または環境変数からGemini APIキーを取得します。"""
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "")
+
+
 # ==========================================
 # 3. サイドバー（詳細オプション）
 # ==========================================
-model_name = "gemma3:4b"
+model_name = "gemini-2.5-flash"
 
 with st.sidebar:
     st.header("🎛️ 生成オプション")
@@ -167,6 +178,14 @@ if generate_btn:
         st.warning("⚠️ まずは画像をアップロードしてください。")
         st.stop()
 
+    api_key = get_api_key()
+    if not api_key:
+        st.error(
+            "⚠️ APIキーが設定されていません。Streamlit Cloudの「Settings」→「Secrets」に "
+            "`GEMINI_API_KEY` を設定してください。"
+        )
+        st.stop()
+
     # プラットフォームごとの文字数や特徴のガイドライン
     platform_guidelines = {
         "Instagram": "視覚的な魅力を引き立て、改行や余白を活かして読みやすくする。保存やコメントを促す一言があると良い。",
@@ -201,41 +220,29 @@ if generate_btn:
 
     try:
         start_time = time.time()
-        status_box.info(
-            f"⏳ 画像を解析中...（モデル: `{model_name}`）\n\n"
-            "※初回実行時やCPU環境では、最初の1文字が出るまで30秒〜数分かかることがあります。"
-        )
+        status_box.info("⏳ AIが画像を解析中...")
 
-        # 画像をさらに軽量化してバイト列に変換（384pxに縮小して解析を高速化）
-        img_bytes = optimize_image_for_ai(image, max_size=384)
+        # 画像を軽量化してバイト列に変換（送信を高速化）
+        img_bytes = optimize_image_for_ai(image, max_size=768)
 
-        stream = ollama.chat(
+        # Gemini APIクライアントの初期化とストリーミング生成
+        client = genai.Client(api_key=api_key)
+        stream = client.models.generate_content_stream(
             model=model_name,
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt,
-                    "images": [img_bytes],
-                }
+            contents=[
+                prompt,
+                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
             ],
-            stream=True,
-            keep_alive="10m",  # モデルを10分間メモリに保持して2回目以降を高速化
-            options={
-                "temperature": 0.8,
-                "num_predict": 600,  # 長すぎないよう上限を設定して高速化
-            },
+            config=types.GenerateContentConfig(
+                temperature=0.8,
+            ),
         )
 
         full_text = ""
         first_token_received = False
 
         for chunk in stream:
-            # ollamaライブラリのバージョン差（オブジェクト形式 / 辞書形式）を吸収してテキストを取得
-            content = ""
-            if hasattr(chunk, "message") and getattr(chunk.message, "content", None):
-                content = chunk.message.content
-            elif isinstance(chunk, dict):
-                content = chunk.get("message", {}).get("content", "")
+            content = getattr(chunk, "text", "") or ""
 
             if content:
                 if not first_token_received:
@@ -254,15 +261,11 @@ if generate_btn:
             st.session_state.generated_result = full_text
             st.session_state.last_platform = platform
         else:
-            status_box.warning("⚠️ AIからテキストが出力されませんでした。別の画像やモデルで試してみてください。")
+            status_box.warning("⚠️ AIからテキストが出力されませんでした。別の画像で試してみてください。")
 
     except Exception as e:
         status_box.empty()
         st.error(f"生成中にエラーが発生しました: {e}")
-        st.info(
-            "💡 **ヒント:** Ollamaが起動しているか、また選択したモデルがダウンロード済みか確認してください。\n\n"
-            f"例: `ollama pull {model_name}`"
-        )
 
 # ==========================================
 # 7. 生成結果のコピーエリア（生成直後・再描画時）
