@@ -1,25 +1,25 @@
 """
-画像アップロードからSNS投稿文＆ハッシュタグを自動生成するStreamlitアプリ（Gemini API / Streamlit Cloud対応版）
+画像アップロードからSNS投稿文＆ハッシュタグを自動生成するStreamlitアプリ（OpenRouter API / Streamlit Cloud対応版）
 
 【事前準備】
 1. 必要なライブラリをインストールしてください:
-   pip install streamlit google-genai pillow
+   pip install streamlit openai pillow
 2. APIキーを以下のいずれかに設定してください（画面にAPIキー入力欄は出しません）:
-   - Streamlit Cloud: 管理画面の「Settings」→「Secrets」に GEMINI_API_KEY = "あなたのAPIキー" を登録
-   - ローカル実行: .streamlit/secrets.toml または環境変数 GEMINI_API_KEY に設定
+   - Streamlit Cloud: 管理画面の「Settings」→「Secrets」に OPENROUTER_API_KEY = "あなたのAPIキー" を登録
+   - ローカル実行: .streamlit/secrets.toml または環境変数 OPENROUTER_API_KEY に設定
 
 【実行方法】
 streamlit run sns_post_generator.py
 """
 
+import base64
 import io
 import os
 import re
 import time
 from PIL import Image
 import streamlit as st
-from google import genai
-from google.genai import types
+from openai import OpenAI
 
 # ==========================================
 # 1. ページの基本設定
@@ -36,7 +36,7 @@ st.caption("写真をアップロードするだけで、プラットフォー�
 # ==========================================
 # 2. 画像の高速化（リサイズ＆JPEG圧縮）関数
 # ==========================================
-def optimize_image_for_ai(img: Image.Image, max_size: int = 512) -> bytes:
+def optimize_image_for_ai(img: Image.Image, max_size: int = 768) -> bytes:
     """AIの処理速度を上げるため、画像を小さくリサイズして軽量なJPEGに変換します。"""
     img_copy = img.copy()
     # 透過画像（PNGなど）をJPEG保存できるようRGBに変換
@@ -59,19 +59,24 @@ def highlight_hashtags(text: str) -> str:
 
 
 def get_api_key() -> str:
-    """Streamlit Secrets または環境変数からGemini APIキーを取得します。"""
+    """Streamlit Secrets または環境変数からOpenRouter APIキーを取得します。"""
     try:
-        if "GEMINI_API_KEY" in st.secrets:
-            return st.secrets["GEMINI_API_KEY"]
+        if "OPENROUTER_API_KEY" in st.secrets:
+            return st.secrets["OPENROUTER_API_KEY"]
     except Exception:
         pass
-    return os.environ.get("GEMINI_API_KEY", "")
+    return os.environ.get("OPENROUTER_API_KEY", "")
 
 
 # ==========================================
 # 3. サイドバー（詳細オプション）
 # ==========================================
-model_name = "gemini-2.5-flash"
+# OpenRouterの無料・画像対応モデル（混雑時は自動で次のモデルへフォールバック）
+FREE_VISION_MODELS = [
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "openrouter/free",
+]
 
 with st.sidebar:
     st.header("🎛️ 生成オプション")
@@ -182,7 +187,7 @@ if generate_btn:
     if not api_key:
         st.error(
             "⚠️ APIキーが設定されていません。Streamlit Cloudの「Settings」→「Secrets」に "
-            "`GEMINI_API_KEY` を設定してください。"
+            "`OPENROUTER_API_KEY` を設定してください。"
         )
         st.stop()
 
@@ -207,42 +212,78 @@ if generate_btn:
 - ハッシュタグの言語: **すべて日本語のみ**にする（英語・アルファベット表記は使わない。例: #カフェ巡り #今日のおやつ #写真好きな人と繋がりたい）
 - ユーザーからの補足情報: {extra_memo if extra_memo.strip() else "特になし"}
 
-【出力フォーマット（簡潔に日本語で出力）】
-まず1行で画像の簡潔な分析を書き、その後に各パターンの「コンセプト」「投稿本文」「ハッシュタグ（#付き）」を見やすく出力してください。見出しは「ハッシュタグ」のみとし、「日本語のハッシュタグ」とは書かないでください。余計な前置きや挨拶は不要です。
+【出力フォーマット】
+見やすいMarkdown形式で、各パターンごとに以下を出力してください。
+- パターン名（例：### パターン1：〇〇風）
+- 投稿文（キャプション）
+- ハッシュタグ（見出しは必ず「ハッシュタグ」のみにし、「日本語のハッシュタグ」と書かないこと。タグ自体はすべて日本語の #タグ で半角スペース区切りにする）
+
+※前置きや挨拶は不要です。すぐにパターン1から出力してください。
 """
 
     st.divider()
-    st.subheader("✨ 生成された投稿案（リアルタイム出力）")
+    st.subheader(f"✨ {platform} 向けの提案結果")
 
-    # 進捗ステータスと出力用の枠を先に用意する
     status_box = st.empty()
     output_box = st.empty()
 
+    status_box.info("⏳ 画像を解析中...（数秒お待ちください）")
+    start_time = time.time()
+
     try:
-        start_time = time.time()
-        status_box.info("⏳ AIが画像を解析中...")
-
-        # 画像を軽量化してバイト列に変換（送信を高速化）
+        # 画像を軽量化してBase64文字列に変換（送信を高速化）
         img_bytes = optimize_image_for_ai(image, max_size=768)
+        base64_image = base64.b64encode(img_bytes).decode("utf-8")
 
-        # Gemini APIクライアントの初期化とストリーミング生成
-        client = genai.Client(api_key=api_key)
-        stream = client.models.generate_content_stream(
-            model=model_name,
-            contents=[
-                prompt,
-                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
-            ],
-            config=types.GenerateContentConfig(
-                temperature=0.8,
-            ),
+        # OpenRouter（OpenAI互換）クライアントの初期化
+        client = OpenAI(
+            base_url="https://openrouter.ai/api/v1",
+            api_key=api_key,
         )
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{base64_image}",
+                        },
+                    },
+                ],
+            }
+        ]
+
+        # 無料モデルの混雑（429等）に備えて順番に試行
+        stream = None
+        last_error = None
+        for model_name in FREE_VISION_MODELS:
+            try:
+                stream = client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    temperature=0.7,
+                    stream=True,
+                )
+                break
+            except Exception as model_err:
+                last_error = model_err
+                continue
+
+        if stream is None:
+            raise last_error
 
         full_text = ""
         first_token_received = False
 
         for chunk in stream:
-            content = getattr(chunk, "text", "") or ""
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            content = getattr(delta, "content", "") or ""
 
             if content:
                 if not first_token_received:
